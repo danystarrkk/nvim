@@ -27,7 +27,7 @@ install_npm() {
     echo "  Instalando npm y nodejs con pacman..."
     sudo pacman -S --noconfirm nodejs npm
     ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin)
+  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
     echo "  Instalando npm y nodejs con apt..."
     sudo apt update && sudo apt install -y nodejs npm
     ;;
@@ -72,7 +72,7 @@ install_system_deps() {
     # Se agrega git, python, go, php, composer, rust y clang/llvm requeridos por Mason y dependencias
     sudo pacman -S --noconfirm git gcc make unzip curl ripgrep fd wl-clipboard python python-pip go php composer rust cargo clang llvm
     ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin)
+  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
     sudo apt update && sudo apt install -y git gcc make unzip curl ripgrep fd-find wl-clipboard python3 python3-pip python3-venv golang php-cli composer cargo rustc clang llvm
     ;;
   fedora | rhel | centos)
