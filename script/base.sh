@@ -29,7 +29,7 @@ install_npm() {
     ;;
   debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
     echo "  Instalando npm y nodejs con apt..."
-    sudo apt update && sudo apt install -y nodejs npm
+    sudo apt update && sudo apt install -y nodejs npm tree-sitter-cli
     ;;
   fedora | rhel | centos)
     echo "  Instalando npm y nodejs con dnf..."
