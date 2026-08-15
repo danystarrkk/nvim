@@ -5,12 +5,12 @@ return {
 	version = false,
 	build = "make",
 	opts = {
-		provider = "deepseek_ninja",
+		provider = "openai",
 		providers = {
-			deepseek_ninja = {
+			openai = {
 				__inherited_from = "openai",
 				endpoint = "https://integrate.api.nvidia.com/v1",
-				model = "deepseek-ai/deepseek-v4-flash",
+				model = "nvidia/nemotron-3-ultra-550b-a55b",
 				api_key_name = "NVIDIA_API_KEY",
 			},
 		},

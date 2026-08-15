@@ -31,6 +31,9 @@ map({ "n", "t" }, "<A-h>", "<cmd>resize +5<CR>", { desc = "Disminuir alto de ter
 map("n", "<C-n>", "<cmd>NvimTreeToggle<CR>", { desc = "Abrir/Cerrar Explorador" })
 map("n", "<leader>e", "<cmd>NvimTreeToggle<CR>", { desc = "Abrir/Cerrar Explorador" })
 
+-- Salir del modo terminal al modo normal usando doble Esc
+map("t", "<Esc><Esc>", "<C-\\><C-n>", { desc = "Entrar en modo normal desde terminal" })
+
 map("n", "<leader>gg", function()
 	local Terminal = require("toggleterm.terminal").Terminal
 	local lazygit = Terminal:new({
