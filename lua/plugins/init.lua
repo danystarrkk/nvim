@@ -19,7 +19,6 @@ return {
 	require("plugins.todo-comments"),
 	require("plugins.autopairs"),
 	require("plugins.smearcursor"),
-	require("plugins.avante"),
 	require("plugins.supermaven"),
 	require("plugins.noice"),
 	require("plugins.nvim-lint"),
