@@ -1,487 +1,692 @@
-#!/bin/bash
-set -euo pipefail
+#!/usr/bin/env bash
+#
+# nvim-setup: cross-distro dependency installer for this Neovim config.
+#
+# Design:
+#   - One data table maps every tool to its per-distro-family package candidates.
+#   - Candidate names are validated against the *live* repository of the local
+#     package manager (pacman -Si, apt-cache show, dnf list, ...), so a wrong or
+#     renamed package never aborts an install: the next candidate is tried, and
+#     if none exists the tool is reported instead of silently breaking.
+#   - Distribution detection uses /etc/os-release ID *and* ID_LIKE, so
+#     derivatives (Pop, Mint, EndeavourOS, CachyOS, Nobara, ...) resolve to the
+#     right family even when their ID is not explicitly listed.
+#
+# Exit codes:
+#   0 success, 1 required tool missing after install/verify, 2 fatal error.
+#
+set -uo pipefail
 
-# Colors for output
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[1;33m'
 readonly BLUE='\033[0;34m'
 readonly NC='\033[0m' # No Color
 
-# Logging functions
 log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
 log_success() { echo -e "${GREEN}[OK]${NC} $*"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 
-# Configuration
+die() {
+  log_error "$*"
+  exit 2
+}
+
+# ---------------------------------------------------------------------------
+# Configuration and state
+# ---------------------------------------------------------------------------
 DRY_RUN=false
 VERBOSE=false
+ASSUME_YES=false
 SKIP_NPM_GLOBAL=false
 SKIP_NVIDIA_KEY=false
-LOG_FILE="/tmp/nvim-setup-$(date +%Y%m%d-%H%M%S).log"
+NO_OPTIONAL=false
+CHECK_ONLY=false
 
-# Parse command line arguments
+LOG_FILE="${NVIM_SETUP_LOG:-/tmp/nvim-setup-$(date +%Y%m%d-%H%M%S).log}"
+
+DISTRO_ID="unknown"
+DISTRO_ID_LIKE=""
+DISTRO_PRETTY="unknown"
+DISTRO_FAMILY="unknown"
+
+NPM_ROOT_G=""
+NEED_SUDO=false
+
+# tool|level|command|family=cand+cand,default=cand
+#   level: required = must install + verify fails if missing
+#          optional = install unless --no-optional, verify only warns
+#          check    = verify only, never installed by this script
+readonly TOOLS_SPEC=(
+  "git|required|git|default=git"
+  "gcc|required|gcc|default=gcc"
+  "make|required|make|default=make"
+  "unzip|required|unzip|default=unzip"
+  "curl|required|curl|default=curl"
+  "ripgrep|required|rg|default=ripgrep"
+  "fd|required|fd|debian=fd-find,arch=fd,rhel=fd,suse=fd,alpine=fd,void=fd,nixos=fd,gentoo=dev-util/fd,default=fd"
+  "python3|required|python3|arch=python,debian=python3,rhel=python3,suse=python3,alpine=python3,void=python3,nixos=python3,gentoo=dev-lang/python,default=python3"
+  "pip|required|pip3|debian=python3-pip,arch=python-pip,rhel=python3-pip,suse=python3-pip,alpine=py3-pip,void=python3-pip,nixos=python3Packages.pip,gentoo=dev-python/pip,default=python3-pip"
+  "venv|required|python3|debian=python3-venv,arch=python,rhel=python3,suse=python3,alpine=python3,void=python3,nixos=python3,gentoo=dev-lang/python,default=python3-venv"
+  "go|required|go|debian=golang-go,rhel=golang,suse=go,alpine=go,void=go,nixos=go,gentoo=dev-lang/go,arch=go,default=go"
+  "php|required|php|debian=php-cli,rhel=php-cli,suse=php8,alpine=php83+php82+php8,void=php,arch=php,nixos=php,gentoo=dev-lang/php,default=php-cli"
+  "composer|required|composer|debian=composer,arch=composer,rhel=composer,suse=composer,alpine=composer,void=composer8.3+composer,nixos=composer,gentoo=dev-php/composer,default=composer"
+  "cargo|required|cargo|arch=rust,void=rust,alpine=cargo,debian=cargo,rhel=cargo,suse=cargo,nixos=cargo,gentoo=dev-lang/rust,default=cargo"
+  "rustc|required|rustc|arch=rust,void=rust,alpine=rust,debian=rustc,rhel=rustc,suse=rust,nixos=rustc,gentoo=dev-lang/rust,default=rustc"
+  "clang|required|clang|default=clang"
+  "llvm|required|llvm-config|alpine=llvm18+llvm17,default=llvm"
+  # tree-sitter CLI: optional on purpose. nvim-treesitter compiles parsers with
+  # the C compiler; the CLI is only needed for manual parser work, and Debian
+  # stable does not ship it.
+  "tree-sitter|optional|tree-sitter|arch=tree-sitter-cli,rhel=tree-sitter-cli,debian=tree-sitter-cli,suse=tree-sitter-cli,alpine=tree-sitter-cli,void=tree-sitter-cli,nixos=tree-sitter,default=tree-sitter-cli"
+  "node|check|node|default=node"
+  "npm|check|npm|default=npm"
+  "nvim|check|nvim|default=nvim"
+  "wl-clipboard|optional|wl-copy|default=wl-clipboard"
+  "lazygit|optional|lazygit|default=lazygit"
+  "fzf|optional|fzf|default=fzf"
+  "bottom|optional|btm|default=bottom"
+  "bat|optional|bat|default=bat"
+  "eza|optional|eza|default=eza"
+  "zoxide|optional|zoxide|default=zoxide"
+)
+
+readonly NPM_PACKAGES=(
+  prettier
+  eslint_d
+  intelephense
+  typescript-language-server
+  "@tailwindcss/language-server"
+  bash-language-server
+  dockerfile-language-server-nodejs
+  vscode-langservers-extracted
+  pyright
+  emmet-language-server
+  live-server
+  typescript
+  neovim
+  "@vtsls/language-server"
+  "@vue/language-server"
+  yaml-language-server
+)
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case $1 in
     --dry-run) DRY_RUN=true ;;
     --verbose) VERBOSE=true ;;
+    --yes | -y) ASSUME_YES=true ;;
+    --check-only) CHECK_ONLY=true ;;
+    --no-optional) NO_OPTIONAL=true ;;
     --skip-npm-global) SKIP_NPM_GLOBAL=true ;;
     --skip-nvidia-key) SKIP_NVIDIA_KEY=true ;;
-    --help)
+    --help | -h)
       cat <<EOF
-Usage: $0 [OPTIONS]
+Usage: ${0##*/} [OPTIONS]
 
 Options:
   --dry-run           Show what would be done without executing
   --verbose           Enable verbose output
+  --yes, -y           Non-interactive: assume yes, skip NVIDIA_API_KEY prompt
+  --check-only        Only verify installed dependencies, install nothing
+  --no-optional       Skip optional packages (wl-clipboard, lazygit, ...)
   --skip-npm-global   Skip global npm package installation
   --skip-nvidia-key   Skip NVIDIA_API_KEY configuration
-  --help              Show this help message
+  --help, -h          Show this help message
 
+Log file: $LOG_FILE
 EOF
       exit 0
       ;;
     *)
-      log_error "Unknown option: $1"
-      exit 1
+      log_error "Unknown option: $1 (see --help)"
+      exit 2
       ;;
     esac
     shift
   done
 }
 
-# Execute command with logging and dry-run support
+# ---------------------------------------------------------------------------
+# Command execution
+# ---------------------------------------------------------------------------
+command_exists() { command -v "$1" &>/dev/null; }
+
+# Run a command with logging and dry-run support. Never uses eval: arguments
+# are passed as an array so names like "@tailwindcss/language-server" are safe.
 run_cmd() {
-  local cmd="$*"
+  local pretty
+  printf -v pretty '%q ' "$@"
+  pretty=${pretty% }
   if [[ "$VERBOSE" == true ]]; then
-    log_info "Running: $cmd"
+    log_info "Running: $pretty"
   fi
-  echo "[$(date '+%H:%M:%S')] $cmd" >>"$LOG_FILE"
+  echo "[$(date '+%F %T')] $pretty" >>"$LOG_FILE"
   if [[ "$DRY_RUN" == true ]]; then
-    log_warn "[DRY-RUN] Would execute: $cmd"
+    log_warn "[dry-run] $pretty"
     return 0
   fi
-  if eval "$cmd" >>"$LOG_FILE" 2>&1; then
+  if "$@" >>"$LOG_FILE" 2>&1; then
     return 0
-  else
-    local exit_code=$?
-    log_error "Command failed (exit code $exit_code): $cmd"
-    log_error "Check log file: $LOG_FILE"
-    return $exit_code
   fi
+  local rc=$?
+  log_error "Command failed (exit $rc): $pretty"
+  log_error "  details: $LOG_FILE"
+  return $rc
 }
 
-# Check if a command exists
-command_exists() {
-  command -v "$1" &>/dev/null
+# ---------------------------------------------------------------------------
+# Distro detection (ID + ID_LIKE -> family)
+# ---------------------------------------------------------------------------
+detect_distro() {
+  local os_release=/etc/os-release
+  if [[ -r "$os_release" ]]; then
+    # shellcheck disable=SC1090
+    DISTRO_ID="$(. "$os_release" && echo "${ID:-unknown}" | tr '[:upper:]' '[:lower:]')"
+    # shellcheck disable=SC1090
+    DISTRO_ID_LIKE="$(. "$os_release" && echo "${ID_LIKE:-}" | tr '[:upper:]' '[:lower:]')"
+    # shellcheck disable=SC1090
+    DISTRO_PRETTY="$(. "$os_release" && echo "${PRETTY_NAME:-$DISTRO_ID}")"
+  elif command_exists lsb_release; then
+    DISTRO_ID="$(lsb_release -si | tr '[:upper:]' '[:lower:]')"
+  elif [[ -f /etc/arch-release ]]; then
+    DISTRO_ID="arch"
+  elif [[ -f /etc/debian_version ]]; then
+    DISTRO_ID="debian"
+  elif [[ -f /etc/fedora-release ]]; then
+    DISTRO_ID="fedora"
+  fi
+  DISTRO_FAMILY="$(resolve_family "$DISTRO_ID" "$DISTRO_ID_LIKE")"
 }
 
-# Check if a package is installed (distro-agnostic)
-package_installed() {
-  local pkg="$1"
-  local distro
-  distro=$(detect_distro)
-  case "$distro" in
-  arch | manjaro | endeavouros | artix)
-    pacman -Q "$pkg" &>/dev/null
-    ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
-    dpkg -l "$pkg" 2>/dev/null | grep -q "^ii"
-    ;;
-  fedora | rhel | centos)
-    rpm -q "$pkg" &>/dev/null
-    ;;
-  opensuse* | suse)
-    rpm -q "$pkg" &>/dev/null
-    ;;
-  alpine)
-    apk info -e "$pkg" &>/dev/null
-    ;;
-  void)
-    xbps-query -l "$pkg" &>/dev/null
-    ;;
-  nixos)
-    nix-env -q | grep -q "^$pkg-"
-    ;;
-  gentoo)
-    equery list "$pkg" &>/dev/null
-    ;;
+# Map a distro ID (or, failing that, any ID_LIKE token) to a package family.
+resolve_family() {
+  local id="$1" id_like="$2" tok
+  case "$id" in
+  arch | manjaro | endeavouros | endeavouros-os | artix | cachyos | arcolinux | garuda | \
+  hyperbola | parabola | rebornos | biglinux | mxlinux) echo "arch" ;;
+  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | raspbian | neon | devuan | \
+  mx | parrot | deepin | trisquel | gnuinos) echo "debian" ;;
+  fedora | rhel | centos | rocky | almalinux | nobara | ol | amzn | clear-linux-os) echo "rhel" ;;
+  opensuse* | sles | suse | sled) echo "suse" ;;
+  alpine) echo "alpine" ;;
+  void) echo "void" ;;
+  nixos) echo "nixos" ;;
+  gentoo | pentoo) echo "gentoo" ;;
   *)
-    return 1
+    for tok in $id_like; do
+      case "$tok" in
+      arch) echo "arch" && return 0 ;;
+      debian | ubuntu) echo "debian" && return 0 ;;
+      rhel | fedora | centos) echo "rhel" && return 0 ;;
+      suse | opensuse) echo "suse" && return 0 ;;
+      alpine) echo "alpine" && return 0 ;;
+      void) echo "void" && return 0 ;;
+      gentoo) echo "gentoo" && return 0 ;;
+      esac
+    done
+    echo "unknown"
     ;;
   esac
 }
 
-# Detect Linux distribution
-detect_distro() {
-  if [[ -f /etc/os-release ]]; then
-    # shellcheck source=/dev/null
-    . /etc/os-release
-    echo "${ID,,}"
-  elif command_exists lsb_release; then
-    lsb_release -si | tr '[:upper:]' '[:lower:]'
-  elif [[ -f /etc/arch-release ]]; then
-    echo "arch"
-  elif [[ -f /etc/debian_version ]]; then
-    echo "debian"
-  elif [[ -f /etc/fedora-release ]]; then
-    echo "fedora"
-  else
-    echo "unknown"
-  fi
+package_manager() {
+  case "$DISTRO_FAMILY" in
+  arch) echo "pacman" ;;
+  debian) echo "apt" ;;
+  rhel) echo "dnf" ;;
+  suse) echo "zypper" ;;
+  alpine) echo "apk" ;;
+  void) echo "xbps" ;;
+  nixos) echo "nix" ;;
+  gentoo) echo "emerge" ;;
+  *) echo "" ;;
+  esac
 }
 
-# Get package name for a given tool based on distro
-get_pkg_name() {
-  local tool="$1"
-  local distro
-  distro=$(detect_distro)
+# ---------------------------------------------------------------------------
+# Tool table helpers
+# ---------------------------------------------------------------------------
+# Print "name level cmd maps" for one tool.
+tool_entry() {
+  local want="$1" line
+  for line in "${TOOLS_SPEC[@]}"; do
+    [[ "${line%%|*}" == "$want" ]] && printf '%s\n' "$line" && return 0
+  done
+  return 1
+}
 
+tool_field() { # tool_field <tool> <field:name|level|cmd|maps>
+  local entry rest
+  entry="$(tool_entry "$1")" || return 1
+  case "$2" in
+  name) echo "${entry%%|*}" ;;
+  level) rest="${entry#*|}"; echo "${rest%%|*}" ;;
+  cmd) rest="${entry#*|}"; rest="${rest#*|}"; echo "${rest%%|*}" ;;
+  maps) rest="${entry#*|}"; rest="${rest#*|}"; echo "${rest#*|}" ;;
+  *) return 1 ;;
+  esac
+}
+
+# Ordered package candidates for a tool on the current family. Family-specific
+# names come first; the generic default is always the last candidate.
+candidates_for() {
+  local tool="$1" maps fam_map cands
+  maps="$(tool_field "$tool" maps)" || return 1
+  for fam_map in ${maps//,/ }; do
+    if [[ "${fam_map%%=*}" == "$DISTRO_FAMILY" ]]; then
+      fam_map="${fam_map#*=}"
+      fam_map="${fam_map//+/ }"
+      echo "$fam_map"
+      break
+    fi
+  done
+  for cands in ${maps//,/ }; do
+    [[ "${cands%%=*}" == "default" ]] && echo "${cands#*=}"
+  done
+  return 0
+}
+
+# True when the tool's command is present, including distro-specific aliases
+# (Debian ships fd as "fdfind" and bat as "batcat").
+cmd_present() {
+  local tool="$1" cmd="$2"
   case "$tool" in
   fd)
-    case "$distro" in
-    debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux) echo "fd-find" ;;
-    *) echo "fd" ;;
-    esac
+    command_exists fd || command_exists fdfind
     ;;
-  wl-clipboard)
-    case "$distro" in
-    alpine) echo "wl-clipboard" ;;
-    nixos) echo "wl-clipboard" ;;
-    *) echo "wl-clipboard" ;;
-    esac
+  bat)
+    command_exists bat || command_exists batcat
     ;;
-  tree-sitter-cli)
-    case "$distro" in
-    debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux) echo "tree-sitter-cli" ;;
-    arch | manjaro | endeavouros | artix) echo "tree-sitter-cli" ;;
-    fedora | rhel | centos) echo "tree-sitter-cli" ;;
-    *) echo "tree-sitter-cli" ;;
-    esac
-    ;;
-  python3-pip)
-    case "$distro" in
-    arch | manjaro | endeavouros | artix) echo "python-pip" ;;
-    *) echo "python3-pip" ;;
-    esac
-    ;;
-  python3-venv)
-    case "$distro" in
-    arch | manjaro | endeavouros | artix) echo "python" ;;
-    *) echo "python3-venv" ;;
-    esac
-    ;;
-  php-cli)
-    case "$distro" in
-    arch | manjaro | endeavouros | artix) echo "php" ;;
-    nixos) echo "php" ;;
-    gentoo) echo "dev-lang/php" ;;
-    alpine) echo "php83-cli" ;;
-    *) echo "php-cli" ;;
-    esac
-    ;;
-  cargo)
-    case "$distro" in
-    arch | manjaro | endeavouros | artix) echo "rust" ;;
-    *) echo "cargo" ;;
-    esac
-    ;;
-  rustc)
-    case "$distro" in
-    arch | manjaro | endeavouros | artix) echo "rust" ;;
-    *) echo "rustc" ;;
-    esac
+  llvm)
+    # Arch ships /usr/bin/llvm-config; Debian ships versioned llvm-config-N.
+    command_exists llvm-config || compgen -G "llvm-config-*" >/dev/null
     ;;
   *)
-    echo "$tool"
+    command_exists "$cmd"
     ;;
   esac
 }
 
-# Install system dependencies for the detected distro
+# ---------------------------------------------------------------------------
+# Package queries
+# ---------------------------------------------------------------------------
+# pkg_installed <pkg>: 0 installed, 1 not installed, 2 unknown distro.
+pkg_installed() {
+  local pkg="$1" out
+  case "$DISTRO_FAMILY" in
+  arch) pacman -Q "$pkg" &>/dev/null ;;
+  debian) dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "^install ok installed$" ;;
+  rhel | suse) rpm -q "$pkg" &>/dev/null ;;
+  alpine) apk info -e "$pkg" &>/dev/null ;;
+  void) xbps-query -l "$pkg" 2>/dev/null | grep -q "^ii" ;;
+  nixos)
+    out="$(nix-env -q 2>/dev/null)"
+    grep -q "^${pkg}-" <<<"$out"
+    ;;
+  gentoo)
+    out="$(equery list "$pkg" 2>/dev/null)"
+    [[ -n "$out" && "$out" != *"( none )"* ]]
+    ;;
+  *) return 2 ;;
+  esac
+}
+
+# pkg_available <pkg>: 0 available in repos, 1 not available, 2 unknown
+# (repo query unsupported or indeterminate -> caller may optimistically try).
+pkg_available() {
+  local pkg="$1" out
+  case "$DISTRO_FAMILY" in
+  arch) pacman -Si "$pkg" &>/dev/null ;;
+  debian) apt-cache show "$pkg" &>/dev/null ;;
+  rhel)
+    out="$(dnf -q list --available "$pkg" 2>/dev/null)"
+    grep -qE "^${pkg//./\\.}\." <<<"$out"
+    ;;
+  suse)
+    out="$(zypper --non-interactive search --match-words --type package "$pkg" 2>/dev/null)"
+    grep -qE "^[[:space:]]*[i+|]?[[:space:]]*\|[[:space:]]*${pkg//./\\.}[[:space:]]*\|" <<<"$out"
+    ;;
+  alpine)
+    out="$(apk search -e "$pkg" 2>/dev/null)"
+    grep -qx "$pkg" <<<"$out"
+    ;;
+  void)
+    out="$(xbps-query -Rs "$pkg" 2>/dev/null)"
+    awk '{print $2}' <<<"$out" | sed 's/-[0-9][0-9._]*_[0-9].*$//' | grep -qx "$pkg"
+    ;;
+  nixos | gentoo) return 2 ;;
+  *) return 2 ;;
+  esac
+}
+
+# resolve_pkg <tool>: prints "<state> <pkg>" where state is "installed" or
+# "available". Returns 1 when no candidate exists in this distro's repos.
+resolve_pkg() {
+  local tool="$1" cand st fallback=""
+  local cands
+  cands="$(candidates_for "$tool")"
+  for cand in $cands; do
+    if pkg_installed "$cand" 2>/dev/null; then
+      echo "installed $cand"
+      return 0
+    fi
+  done
+  for cand in $cands; do
+    pkg_available "$cand"
+    st=$?
+    if [[ $st -eq 0 ]]; then
+      echo "available $cand"
+      return 0
+    elif [[ $st -eq 2 && -z "$fallback" ]]; then
+      fallback="$cand"
+    fi
+  done
+  if [[ -n "$fallback" ]]; then
+    echo "available $fallback"
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Install steps
+# ---------------------------------------------------------------------------
+ensure_sudo() {
+  [[ "$DRY_RUN" == true ]] && return 0
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] && return 0
+  if ! command_exists sudo; then
+    die "sudo is required to install system packages but is not installed. Run as root or install sudo."
+  fi
+  if [[ "$ASSUME_YES" == false && -t 0 ]]; then
+    log_info "Requesting sudo credentials..."
+    sudo -v || die "Could not obtain sudo credentials."
+  fi
+}
+
 install_system_deps() {
-  local distro
-  distro=$(detect_distro)
-  log_info "Installing system dependencies for $distro..."
+  local pm
+  pm="$(package_manager)"
+  if [[ -z "$pm" ]]; then
+    log_warn "Unsupported distribution: $DISTRO_ID (family: $DISTRO_FAMILY)."
+    log_warn "Skipping system package installation; install these tools manually:"
+    local t
+    for t in "${TOOLS_SPEC[@]}"; do
+      [[ "$(tool_field "${t%%|*}" level)" == "check" ]] && continue
+      cmd_present "${t%%|*}" "$(tool_field "${t%%|*}" cmd)" || printf '  %s\n' "${t%%|*}"
+    done
+    return 0
+  fi
 
-  # Base packages needed for Neovim + Mason + LSPs
-  local base_packages=(
-    git
-    gcc
-    make
-    unzip
-    curl
-    ripgrep
-    fd
-    python3
-    python3-pip
-    python3-venv
-    go
-    php
-    php-cli
-    composer
-    cargo
-    rustc
-    clang
-    llvm
-    tree-sitter-cli
-  )
+  log_info "Detected: $DISTRO_PRETTY (family: $DISTRO_FAMILY, package manager: $pm)"
 
-  # Optional packages (may not be available on all distros)
-  local optional_packages=(
-    wl-clipboard
-    lazygit
-    fzf
-    bottom
-    bat
-    eza
-    zoxide
-  )
+  local tool level cmd t
+  local -a to_install=()
+  local -a missing_after=()
 
-  local all_packages=()
-  for pkg in "${base_packages[@]}"; do
-    all_packages+=("$(get_pkg_name "$pkg")")
-  done
-  for pkg in "${optional_packages[@]}"; do
-    all_packages+=("$(get_pkg_name "$pkg")")
-  done
+  for t in "${TOOLS_SPEC[@]}"; do
+    tool="${t%%|*}"
+    level="$(tool_field "$tool" level)"
+    cmd="$(tool_field "$tool" cmd)"
+    [[ "$level" == "check" ]] && continue
+    [[ "$NO_OPTIONAL" == true && "$level" == "optional" ]] && continue
 
-  # Filter out duplicates and empty entries
-  local unique_packages=()
-  local seen=()
-  for pkg in "${all_packages[@]}"; do
-    [[ -n "$pkg" && ! " ${seen[*]} " =~ " ${pkg} " ]] && unique_packages+=("$pkg") && seen+=("$pkg")
-  done
+    if cmd_present "$tool" "$cmd"; then
+      log_success "Already present: $tool ($cmd)"
+      continue
+    fi
 
-  # Check which packages are already installed
-    # First check if the command/binary exists (covers npm, manual installs, etc.)
-    # Then fall back to package manager check
-  local missing_packages=()
-  local installed_packages=()
-  for pkg in "${unique_packages[@]}"; do
-      # Map package name to command name for detection
-      local cmd_name="$pkg"
-      case "$pkg" in
-        tree-sitter-cli) cmd_name="tree-sitter" ;;
-        python3-pip|python-pip) cmd_name="pip3" ;;
-        python3-venv|python) cmd_name="python3" ;;
-        php-cli|php) cmd_name="php" ;;
-        cargo|rust) cmd_name="cargo" ;;
-        rustc|rust) cmd_name="rustc" ;;
-        nodejs|nodejs-lts) cmd_name="node" ;;
-        npm|nodejs-npm) cmd_name="npm" ;;
-        ripgrep) cmd_name="rg" ;;
-        fd-find|fd) cmd_name="fd" ;;
-        wl-clipboard) cmd_name="wl-copy" ;;
-        bottom) cmd_name="btm" ;;
-        lazygit) cmd_name="lazygit" ;;
-        fzf) cmd_name="fzf" ;;
-        bat) cmd_name="bat" ;;
-        eza) cmd_name="eza" ;;
-        zoxide) cmd_name="zoxide" ;;
-      esac
-  
-      if command_exists "$cmd_name" || package_installed "$pkg"; then
-      installed_packages+=("$pkg")
-        log_success "Already installed: $pkg (command: $cmd_name)"
+    local state pkg
+    if state="$(resolve_pkg "$tool")"; then
+      pkg="${state#* }"
+      if [[ "$state" == installed\ * ]]; then
+        log_warn "$tool: package $pkg is installed but '$cmd' is not in PATH (restart shell or fix PATH)"
+        continue
+      fi
+      to_install+=("$pkg")
+      log_info "Will install: $pkg (for $tool)"
     else
-      missing_packages+=("$pkg")
+      log_warn "No package found for '$tool' on $DISTRO_FAMILY. Candidates tried: $(candidates_for "$tool" | tr '\n' ' ')"
+      [[ "$level" == "optional" ]] || missing_after+=("$tool")
     fi
   done
 
-  if [[ ${#missing_packages[@]} -eq 0 ]]; then
-    log_success "All system packages are already installed!"
-    return 0
-  fi
-
-  log_info "Packages to install: ${missing_packages[*]}"
-  if [[ ${#installed_packages[@]} -gt 0 ]]; then
-    log_info "Already installed (skipped): ${installed_packages[*]}"
-  fi
-
-  case "$distro" in
-  arch | manjaro | endeavouros | artix)
-    run_cmd "sudo pacman -Syu --noconfirm --needed ${missing_packages[*]}"
-    ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
-    run_cmd "sudo apt update && sudo apt install -y ${missing_packages[*]}"
-    # Create symlink for fd-find -> fd on debian/ubuntu
-    if command_exists fdfind && ! command_exists fd; then
-      run_cmd "sudo ln -sf $(command -v fdfind) /usr/local/bin/fd"
-    fi
-    ;;
-  fedora | rhel | centos)
-    run_cmd "sudo dnf install -y ${missing_packages[*]}"
-    ;;
-  opensuse* | suse)
-    run_cmd "sudo zypper install -y ${missing_packages[*]}"
-    ;;
-  alpine)
-    run_cmd "sudo apk add ${missing_packages[*]}"
-    ;;
-  void)
-    run_cmd "sudo xbps-install -Sy ${missing_packages[*]}"
-    ;;
-  nixos)
-    # NixOS uses nix-env or configuration.nix; we'll try nix-env for user packages
-    for pkg in "${missing_packages[@]}"; do
-      run_cmd "nix-env -iA nixpkgs.$pkg" || log_warn "Failed to install $pkg via nix-env (may need configuration.nix)"
-    done
-    ;;
-  gentoo)
-    for pkg in "${missing_packages[@]}"; do
-      run_cmd "sudo emerge --ask=n $pkg" || log_warn "Failed to emerge $pkg"
-    done
-    ;;
-  *)
-    log_error "Unsupported distribution: $distro"
-    log_error "Please install dependencies manually:"
-    printf '  %s\n' "${missing_packages[@]}"
-    exit 1
-    ;;
-  esac
-
-  log_success "System dependencies installation completed"
-}
-
-# Install Node.js and npm
-install_npm() {
-  local distro
-  distro=$(detect_distro)
-  log_info "Installing Node.js and npm for $distro..."
-
-  if command_exists node && command_exists npm; then
-    log_success "Node.js ($(node --version)) and npm ($(npm --version)) already installed"
-    return 0
-  fi
-
-  case "$distro" in
-  arch | manjaro | endeavouros | artix)
-    run_cmd "sudo pacman -S --noconfirm --needed nodejs npm"
-    ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin | kali | kali-linux)
-    # Use NodeSource repository for newer Node.js versions
-    if ! command_exists node; then
-      run_cmd "curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -"
-    fi
-    run_cmd "sudo apt install -y nodejs"
-    ;;
-  fedora | rhel | centos)
-    run_cmd "sudo dnf module install -y nodejs:20/common"
-    ;;
-  opensuse* | suse)
-    run_cmd "sudo zypper install -y nodejs20 npm20"
-    ;;
-  alpine)
-    run_cmd "sudo apk add nodejs npm"
-    ;;
-  void)
-    run_cmd "sudo xbps-install -S nodejs npm"
-    ;;
-  nixos)
-    run_cmd "nix-env -iA nixpkgs.nodejs_lts"
-    ;;
-  gentoo)
-    run_cmd "sudo emerge --ask=n net-libs/nodejs"
-    ;;
-  *)
-    log_error "Unsupported distribution for Node.js installation: $distro"
-    exit 1
-    ;;
-  esac
-
-  # Verify installation
-  if command_exists node && command_exists npm; then
-    log_success "Node.js ($(node --version)) and npm ($(npm --version)) installed successfully"
+  if [[ ${#to_install[@]} -gt 0 ]]; then
+    ensure_sudo
+    # Refresh metadata once; a failure here is not fatal (lists may be current).
+    case "$DISTRO_FAMILY" in
+    debian)
+      run_cmd sudo apt-get update -qq || log_warn "apt-get update failed; continuing with cached lists"
+      ;;
+    void)
+      run_cmd sudo xbps-install -S -y || log_warn "xbps index refresh failed; continuing"
+      ;;
+    esac
+    install_packages "${to_install[@]}"
   else
-    log_error "Node.js/npm installation failed"
-    exit 1
+    log_success "No system packages pending installation"
+  fi
+
+  # Debian/Ubuntu name their binaries differently; bridge the gap once tools exist.
+  if [[ "$DISTRO_FAMILY" == "debian" ]]; then
+    if command_exists fdfind && ! command_exists fd; then
+      run_cmd sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+    fi
+    if command_exists batcat && ! command_exists bat; then
+      run_cmd sudo ln -sf "$(command -v batcat)" /usr/local/bin/bat
+    fi
+  fi
+
+  # Re-check required tools that were not resolvable/installed.
+  for tool in ${missing_after[@]+"${missing_after[@]}"}; do
+    cmd="$(tool_field "$tool" cmd)"
+    cmd_present "$tool" "$cmd" || log_warn "Required tool still missing: $tool"
+  done
+}
+
+# Install a package list with one transaction per package manager; on failure,
+# retry each package individually so a single bad name never blocks the rest.
+install_packages() {
+  local -a pkgs=("$@")
+  local -a cmd
+  case "$DISTRO_FAMILY" in
+  arch) cmd=(sudo pacman -Syu --needed --noconfirm --) ;;
+  debian) cmd=(sudo apt-get install -y --) ;;
+  rhel) cmd=(sudo dnf install -y --) ;;
+  suse) cmd=(sudo zypper --non-interactive install -y --) ;;
+  alpine) cmd=(sudo apk add --) ;;
+  void) cmd=(sudo xbps-install -y --) ;;
+  nixos | gentoo) cmd=("") ;; # handled per package below
+  *) cmd=("") ;;
+  esac
+
+  if [[ -n "${cmd[0]}" ]]; then
+    if run_cmd "${cmd[@]}" "${pkgs[@]}"; then
+      log_success "Installed: ${pkgs[*]}"
+      return 0
+    fi
+    log_warn "Batch install failed; retrying packages one by one to isolate bad names"
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+      if run_cmd "${cmd[@]}" "$pkg"; then
+        log_success "Installed: $pkg"
+      else
+        log_warn "Could not install: $pkg (continuing)"
+      fi
+    done
+    return 0
+  fi
+
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    case "$DISTRO_FAMILY" in
+    nixos)
+      run_cmd nix-env -iA "nixpkgs.$pkg" || log_warn "Failed: nix-env -iA nixpkgs.$pkg (use configuration.nix instead)"
+      ;;
+    gentoo)
+      run_cmd sudo emerge --ask=n "$pkg" || log_warn "Failed: emerge $pkg"
+      ;;
+    esac
+  done
+}
+
+install_node() {
+  if command_exists node && command_exists npm; then
+    log_success "Node.js ($(node --version 2>/dev/null)) and npm ($(npm --version 2>/dev/null)) already installed"
+    return 0
+  fi
+  log_info "Installing Node.js and npm..."
+  ensure_sudo
+  case "$DISTRO_FAMILY" in
+  arch)
+    run_cmd sudo pacman -S --needed --noconfirm -- nodejs npm
+    ;;
+  debian)
+    if ! command_exists node; then
+      run_cmd curl -fsSL https://deb.nodesource.com/setup_lts.x -o /tmp/nodesource_setup.sh &&
+        run_cmd sudo -E bash /tmp/nodesource_setup.sh &&
+        rm -f /tmp/nodesource_setup.sh
+    fi
+    run_cmd sudo apt-get install -y nodejs
+    ;;
+  rhel)
+    run_cmd sudo dnf install -y nodejs ||
+      log_warn "dnf nodejs failed; try: sudo dnf module install -y nodejs:20/common"
+    ;;
+  suse)
+    run_cmd sudo zypper --non-interactive install -y nodejs npm
+    ;;
+  alpine)
+    run_cmd sudo apk add nodejs npm
+    ;;
+  void)
+    run_cmd sudo xbps-install -y nodejs npm
+    ;;
+  nixos)
+    run_cmd nix-env -iA nixpkgs.nodejs
+    ;;
+  gentoo)
+    run_cmd sudo emerge --ask=n net-libs/nodejs
+    ;;
+  *)
+    log_warn "Unsupported distribution for Node.js: $DISTRO_ID. Install Node.js >= 18 manually."
+    return 0
+    ;;
+  esac
+
+  if command_exists node && command_exists npm; then
+    log_success "Node.js ($(node --version)) and npm ($(npm --version)) installed"
+  else
+    log_warn "Node.js/npm installation did not complete; global npm packages will be skipped"
   fi
 }
 
-# Install global npm packages
+npm_global_installed() {
+  local pkg="$1"
+  [[ -n "$NPM_ROOT_G" && -d "$NPM_ROOT_G/$pkg" ]]
+}
+
 install_npm_globals() {
   if [[ "$SKIP_NPM_GLOBAL" == true ]]; then
-    log_warn "Skipping global npm package installation (--skip-npm-global)"
+    log_warn "Skipping global npm packages (--skip-npm-global)"
+    return 0
+  fi
+  if ! command_exists npm; then
+    log_warn "npm not available; skipping global npm packages"
     return 0
   fi
 
-  log_info "Installing global npm packages..."
+  NPM_ROOT_G="$(npm root -g 2>/dev/null || true)"
+  if [[ -z "$NPM_ROOT_G" ]]; then
+    log_warn "Could not resolve npm global root; skipping global npm packages"
+    return 0
+  fi
+  log_info "Global npm packages (prefix: $NPM_ROOT_G)"
 
-  local npm_packages=(
-    prettier
-    eslint_d
-    intelephense
-    typescript-language-server
-    "@tailwindcss/language-server"
-    bash-language-server
-    dockerfile-language-server-nodejs
-    vscode-langservers-extracted
-    pyright
-    emmet-language-server
-    live-server
-    tree-sitter-cli
-    typescript
-    neovim
-    "@vtsls/language-server"
-    "@vue/language-server"
-    "yaml-language-server"
-    "dockerfile-language-server-nodejs"
-  )
-
-  # Check if npm prefix is writable without sudo
-  local npm_prefix
-  npm_prefix=$(npm config get prefix 2>/dev/null || echo "/usr/local")
-  local use_sudo=false
-
-  if [[ ! -w "$npm_prefix" && "$npm_prefix" != "$HOME"* ]]; then
-    use_sudo=true
-    log_warn "npm prefix ($npm_prefix) not writable, using sudo"
+  local -a npm_cmd=(npm install -g --)
+  local prefix
+  prefix="$(npm config get prefix 2>/dev/null || echo /usr/local)"
+  if [[ ! -w "$prefix" && "$prefix" != "$HOME"* && "${EUID:-$(id -u)}" -ne 0 && "$DRY_RUN" == false ]]; then
+    log_warn "npm prefix ($prefix) is not writable; using sudo"
+    ensure_sudo
+    npm_cmd=(sudo npm install -g --)
   fi
 
-  local npm_cmd="npm install -g"
-  [[ "$use_sudo" == true ]] && npm_cmd="sudo $npm_cmd"
-
-  local missing_npm_packages=()
-  local installed_npm_packages=()
-
-  for pkg in "${npm_packages[@]}"; do
-    if npm list -g "$pkg" &>/dev/null; then
-      installed_npm_packages+=("$pkg")
+  local pkg
+  local -a missing=()
+  for pkg in "${NPM_PACKAGES[@]}"; do
+    if npm_global_installed "$pkg"; then
       log_success "Already installed: $pkg"
     else
-      missing_npm_packages+=("$pkg")
+      missing+=("$pkg")
     fi
   done
-
-  if [[ ${#missing_npm_packages[@]} -eq 0 ]]; then
-    log_success "All global npm packages are already installed!"
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    log_success "All global npm packages are already installed"
     return 0
   fi
 
-  log_info "npm packages to install: ${missing_npm_packages[*]}"
-  if [[ ${#installed_npm_packages[@]} -gt 0 ]]; then
-    log_info "Already installed (skipped): ${installed_npm_packages[*]}"
-  fi
-
-  for pkg in "${missing_npm_packages[@]}"; do
-    log_info "Installing npm package: $pkg"
-    if run_cmd "$npm_cmd $pkg"; then
+  for pkg in "${missing[@]}"; do
+    if run_cmd "${npm_cmd[@]}" "$pkg"; then
       log_success "Installed: $pkg"
     else
-      log_warn "Failed to install: $pkg (continuing...)"
+      log_warn "Failed to install npm package: $pkg (continuing)"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+verify_installations() {
+  log_info "Verifying installations..."
+  local failed_required=0
+  local tool level cmd t pkg
+
+  for t in "${TOOLS_SPEC[@]}"; do
+    tool="${t%%|*}"
+    level="$(tool_field "$tool" level)"
+    cmd="$(tool_field "$tool" cmd)"
+    if cmd_present "$tool" "$cmd"; then
+      log_success "Found: $cmd"
+    elif [[ "$level" == "optional" ]]; then
+      log_warn "Missing (optional): $tool"
+    else
+      log_error "Missing (required): $tool (command: $cmd)"
+      failed_required=1
     fi
   done
 
-  log_success "Global npm packages installation completed"
+  if command_exists npm; then
+    NPM_ROOT_G="${NPM_ROOT_G:-$(npm root -g 2>/dev/null || true)}"
+    local pkg
+    for pkg in "${NPM_PACKAGES[@]}"; do
+      if npm_global_installed "$pkg"; then
+        log_success "npm global: $pkg"
+      else
+        log_warn "npm global missing: $pkg"
+      fi
+    done
+  fi
+
+  if [[ $failed_required -ne 0 ]]; then
+    log_error "Some required tools are missing. See log: $LOG_FILE"
+    return 1
+  fi
+  log_success "All required tools verified successfully"
+  return 0
 }
 
-# Detect shell configuration file
+# ---------------------------------------------------------------------------
+# NVIDIA_API_KEY
+# ---------------------------------------------------------------------------
 detect_shell_config() {
   local shell_name
-  shell_name=$(basename "$SHELL")
+  shell_name="$(basename "${SHELL:-/bin/bash}")"
   case "$shell_name" in
   bash) echo "~/.bashrc" ;;
   zsh) echo "~/.zshrc" ;;
@@ -490,151 +695,58 @@ detect_shell_config() {
   esac
 }
 
-# Setup NVIDIA_API_KEY in shell configuration
 setup_nvidia_api_key() {
-  if [[ "$SKIP_NVIDIA_KEY" == true ]]; then
-    log_warn "Skipping NVIDIA_API_KEY configuration (--skip-nvidia-key)"
+  if [[ "$SKIP_NVIDIA_KEY" == true || "$ASSUME_YES" == true || "$DRY_RUN" == true ]]; then
+    log_warn "Skipping NVIDIA_API_KEY configuration"
     return 0
   fi
-
-  local config_file
-  config_file=$(detect_shell_config)
-  local config_path="${config_file/#\~/$HOME}"
-
-  log_info "Configuring NVIDIA_API_KEY"
-  log_info "Shell: $(basename "$SHELL")"
-  log_info "Config file: $config_file"
-
-  # Check if already in environment
+  if [[ ! -t 0 ]]; then
+    log_warn "Non-interactive session; skipping NVIDIA_API_KEY (configure it manually later)"
+    return 0
+  fi
   if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
     log_success "NVIDIA_API_KEY already set in current session"
     return 0
   fi
 
-  # Check if already in config file
+  local config_file config_path
+  config_file="$(detect_shell_config)"
+  config_path="${config_file/#\~/$HOME}"
   if [[ -f "$config_path" ]] && grep -q "NVIDIA_API_KEY" "$config_path" 2>/dev/null; then
     log_success "NVIDIA_API_KEY already configured in $config_file"
-    # shellcheck source=/dev/null
-    source "$config_path" 2>/dev/null || true
     return 0
   fi
 
   echo
   log_info "Please enter your NVIDIA_API_KEY (or press Enter to skip):"
+  local nvidia_key
   read -r -p "  API Key: " nvidia_key
-
   if [[ -z "$nvidia_key" ]]; then
     log_warn "No API key provided. You can configure it later manually."
     return 0
   fi
 
   mkdir -p "$(dirname "$config_path")"
-
-  case "$(basename "$SHELL")" in
-  fish)
+  if [[ "$(basename "${SHELL:-/bin/bash}")" == "fish" ]]; then
     {
       echo ""
       echo "# NVIDIA_API_KEY for AI agent"
       echo "set -x NVIDIA_API_KEY \"$nvidia_key\""
     } >>"$config_path"
-    ;;
-  *)
+  else
     {
       echo ""
       echo "# NVIDIA_API_KEY for AI agent"
       echo "export NVIDIA_API_KEY=\"$nvidia_key\""
     } >>"$config_path"
-    ;;
-  esac
-
+  fi
   log_success "NVIDIA_API_KEY added to $config_file"
   export NVIDIA_API_KEY="$nvidia_key"
-  log_success "NVIDIA_API_KEY loaded in current session"
 }
 
-# Verify installations
-verify_installations() {
-  log_info "Verifying installations..."
-
-  local required_commands=(
-    "git"
-    "gcc"
-    "make"
-    "unzip"
-    "curl"
-    "rg"
-    "fd"
-    "python3"
-    "pip3"
-    "go"
-    "php"
-    "composer"
-    "cargo"
-    "rustc"
-    "clang"
-    "node"
-    "npm"
-    "nvim"
-  )
-
-  local optional_commands=(
-    "lazygit"
-    "fzf"
-    "btm"
-    "bat"
-    "eza"
-    "zoxide"
-    "wl-copy"
-  )
-
-  local missing_required=()
-  local missing_optional=()
-
-  for cmd in "${required_commands[@]}"; do
-    if command_exists "$cmd"; then
-      log_success "Found: $cmd"
-    else
-      missing_required+=("$cmd")
-      log_error "Missing (required): $cmd"
-    fi
-  done
-
-  for cmd in "${optional_commands[@]}"; do
-    if command_exists "$cmd"; then
-      log_success "Found: $cmd"
-    else
-      missing_optional+=("$cmd")
-      log_warn "Missing (optional): $cmd"
-    fi
-  done
-
-  # Verify npm global packages
-  local npm_globals=(
-    "prettier"
-    "eslint_d"
-    "typescript-language-server"
-    "pyright"
-    "tree-sitter-cli"
-  )
-
-  for pkg in "${npm_globals[@]}"; do
-    if npm list -g "$pkg" &>/dev/null; then
-      log_success "npm global: $pkg"
-    else
-      log_warn "npm global missing: $pkg"
-    fi
-  done
-
-  if [[ ${#missing_required[@]} -gt 0 ]]; then
-    log_error "Some required tools are missing. Check the log for details."
-    return 1
-  fi
-
-  log_success "All required tools verified successfully!"
-  return 0
-}
-
-# Print summary
+# ---------------------------------------------------------------------------
+# Summary / main
+# ---------------------------------------------------------------------------
 print_summary() {
   echo
   log_info "========================================="
@@ -655,16 +767,22 @@ print_summary() {
   echo
 }
 
-# Main function
 main() {
   parse_args "$@"
 
   log_info "Starting Neovim dependencies setup..."
   log_info "Log file: $LOG_FILE"
-  [[ "$DRY_RUN" == true ]] && log_warn "DRY RUN MODE - No changes will be made"
+  [[ "$DRY_RUN" == true ]] && log_warn "DRY RUN MODE - no changes will be made"
+
+  detect_distro
+
+  if [[ "$CHECK_ONLY" == true ]]; then
+    verify_installations
+    exit $?
+  fi
 
   install_system_deps
-  install_npm
+  install_node
   install_npm_globals
 
   if ! verify_installations; then
@@ -675,11 +793,12 @@ main() {
 
   setup_nvidia_api_key
   print_summary
-
   log_success "Setup completed successfully!"
 }
 
-# Run main if script is executed directly
+trap 'log_error "Interrupted"; exit 130' INT TERM
+
+# Run main only when executed directly (allows sourcing for tests).
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi
