@@ -11,7 +11,13 @@ return {
     },
     pickers = {
       find_files = { hidden = true },
-      live_grep = { additional_args = function(opts) return { "--hidden" } end },
+      live_grep = {
+        additional_args = function() return { "--hidden" } end,
+        -- file_ignore_patterns global también aplica a live_grep, lo que impide
+        -- buscar texto dentro de node_modules/dist/vendor/build. En este picker
+        -- se limpia para que la búsqueda sea completa.
+        file_ignore_patterns = {},
+      },
     },
   },
 }

@@ -10,6 +10,8 @@ return {
 			typescript = { "eslint_d" },
 			typescriptreact = { "eslint_d" },
 			php = { "phpstan" },
+			sh = { "shellcheck" },
+			bash = { "shellcheck" },
 		}
 
 		lint.linters.eslint_d.condition = function(ctx)

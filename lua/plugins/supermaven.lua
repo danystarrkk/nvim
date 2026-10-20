@@ -8,7 +8,7 @@ return {
         accept_word = "<A-a>",
         clear_suggestion = "<C-e>",
       },
-      ignore_filetypes = { "Avante" },
+      ignore_filetypes = {},
       color = {
         suggestion_color = "#8b949e",
         cterm = 244,

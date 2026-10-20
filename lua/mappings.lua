@@ -26,8 +26,8 @@ map("v", "<leader>wc", "gc", { desc = "Toggle comment", remap = true })
 -- Terminal y Explorador
 pcall(vim.keymap.del, "n", "<A-i>")
 pcall(vim.keymap.del, "t", "<A-i>")
-map({ "n", "t" }, "<A-v>", "<cmd>resize -5<CR>", { desc = "Aumentar alto de terminal" })
-map({ "n", "t" }, "<A-h>", "<cmd>resize +5<CR>", { desc = "Disminuir alto de terminal" })
+map({ "n", "t" }, "<A-v>", "<cmd>resize +5<CR>", { desc = "Aumentar alto de la ventana" })
+map({ "n", "t" }, "<A-h>", "<cmd>resize -5<CR>", { desc = "Reducir alto de la ventana" })
 map("n", "<C-n>", "<cmd>NvimTreeToggle<CR>", { desc = "Abrir/Cerrar Explorador" })
 map("n", "<leader>e", "<cmd>NvimTreeToggle<CR>", { desc = "Abrir/Cerrar Explorador" })
 
