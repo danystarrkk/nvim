@@ -8,7 +8,9 @@ if not vim.uv.fs_stat(lazypath) then
 end
 
 vim.opt.rtp:prepend(lazypath)
-vim.o.shell = "/bin/zsh"
+if vim.fn.executable("zsh") == 1 then
+	vim.o.shell = "zsh"
+end
 
 local lazy_config = require("configs.lazy")
 

@@ -5,6 +5,7 @@ return {
 			"lua-language-server",
 			"stylua",
 			"html-lsp",
+			"emmet-language-server",
 			"css-lsp",
 			"prettier",
 			"typescript-language-server",

@@ -40,7 +40,6 @@ DRY_RUN=false
 VERBOSE=false
 ASSUME_YES=false
 SKIP_NPM_GLOBAL=false
-SKIP_NVIDIA_KEY=false
 NO_OPTIONAL=false
 CHECK_ONLY=false
 
@@ -75,7 +74,7 @@ readonly TOOLS_SPEC=(
   "cargo|required|cargo|arch=rust,void=rust,alpine=cargo,debian=cargo,rhel=cargo,suse=cargo,nixos=cargo,gentoo=dev-lang/rust,default=cargo"
   "rustc|required|rustc|arch=rust,void=rust,alpine=rust,debian=rustc,rhel=rustc,suse=rust,nixos=rustc,gentoo=dev-lang/rust,default=rustc"
   "clang|required|clang|default=clang"
-  "llvm|required|llvm-config|alpine=llvm18+llvm17,default=llvm"
+  "llvm|optional|llvm-config|rhel=llvm-devel,alpine=llvm18+llvm17,default=llvm"
   # tree-sitter CLI: optional on purpose. nvim-treesitter compiles parsers with
   # the C compiler; the CLI is only needed for manual parser work, and Debian
   # stable does not ship it.
@@ -106,9 +105,6 @@ readonly NPM_PACKAGES=(
   live-server
   typescript
   neovim
-  "@vtsls/language-server"
-  "@vue/language-server"
-  yaml-language-server
 )
 
 # ---------------------------------------------------------------------------
@@ -123,7 +119,6 @@ parse_args() {
     --check-only) CHECK_ONLY=true ;;
     --no-optional) NO_OPTIONAL=true ;;
     --skip-npm-global) SKIP_NPM_GLOBAL=true ;;
-    --skip-nvidia-key) SKIP_NVIDIA_KEY=true ;;
     --help | -h)
       cat <<EOF
 Usage: ${0##*/} [OPTIONS]
@@ -131,11 +126,10 @@ Usage: ${0##*/} [OPTIONS]
 Options:
   --dry-run           Show what would be done without executing
   --verbose           Enable verbose output
-  --yes, -y           Non-interactive: assume yes, skip NVIDIA_API_KEY prompt
+  --yes, -y           Non-interactive: assume yes
   --check-only        Only verify installed dependencies, install nothing
   --no-optional       Skip optional packages (wl-clipboard, lazygit, ...)
   --skip-npm-global   Skip global npm package installation
-  --skip-nvidia-key   Skip NVIDIA_API_KEY configuration
   --help, -h          Show this help message
 
 Log file: $LOG_FILE
@@ -208,9 +202,9 @@ resolve_family() {
   local id="$1" id_like="$2" tok
   case "$id" in
   arch | manjaro | endeavouros | endeavouros-os | artix | cachyos | arcolinux | garuda | \
-  hyperbola | parabola | rebornos | biglinux | mxlinux) echo "arch" ;;
+  hyperbola | parabola | rebornos | biglinux) echo "arch" ;;
   debian | ubuntu | pop | linuxmint | elementary | zorin | kali | raspbian | neon | devuan | \
-  mx | parrot | deepin | trisquel | gnuinos) echo "debian" ;;
+  mx | mxlinux | parrot | deepin | trisquel | gnuinos) echo "debian" ;;
   fedora | rhel | centos | rocky | almalinux | nobara | ol | amzn | clear-linux-os) echo "rhel" ;;
   opensuse* | sles | suse | sled) echo "suse" ;;
   alpine) echo "alpine" ;;
@@ -301,6 +295,9 @@ cmd_present() {
     ;;
   bat)
     command_exists bat || command_exists batcat
+    ;;
+  venv)
+    command_exists python3 && python3 -m venv --help &>/dev/null && python3 -c "import ensurepip" &>/dev/null
     ;;
   llvm)
     # Arch ships /usr/bin/llvm-config; Debian ships versioned llvm-config-N.
@@ -682,7 +679,7 @@ verify_installations() {
 }
 
 # ---------------------------------------------------------------------------
-# NVIDIA_API_KEY
+# Shell config detection
 # ---------------------------------------------------------------------------
 detect_shell_config() {
   local shell_name
@@ -695,54 +692,6 @@ detect_shell_config() {
   esac
 }
 
-setup_nvidia_api_key() {
-  if [[ "$SKIP_NVIDIA_KEY" == true || "$ASSUME_YES" == true || "$DRY_RUN" == true ]]; then
-    log_warn "Skipping NVIDIA_API_KEY configuration"
-    return 0
-  fi
-  if [[ ! -t 0 ]]; then
-    log_warn "Non-interactive session; skipping NVIDIA_API_KEY (configure it manually later)"
-    return 0
-  fi
-  if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
-    log_success "NVIDIA_API_KEY already set in current session"
-    return 0
-  fi
-
-  local config_file config_path
-  config_file="$(detect_shell_config)"
-  config_path="${config_file/#\~/$HOME}"
-  if [[ -f "$config_path" ]] && grep -q "NVIDIA_API_KEY" "$config_path" 2>/dev/null; then
-    log_success "NVIDIA_API_KEY already configured in $config_file"
-    return 0
-  fi
-
-  echo
-  log_info "Please enter your NVIDIA_API_KEY (or press Enter to skip):"
-  local nvidia_key
-  read -r -p "  API Key: " nvidia_key
-  if [[ -z "$nvidia_key" ]]; then
-    log_warn "No API key provided. You can configure it later manually."
-    return 0
-  fi
-
-  mkdir -p "$(dirname "$config_path")"
-  if [[ "$(basename "${SHELL:-/bin/bash}")" == "fish" ]]; then
-    {
-      echo ""
-      echo "# NVIDIA_API_KEY for AI agent"
-      echo "set -x NVIDIA_API_KEY \"$nvidia_key\""
-    } >>"$config_path"
-  else
-    {
-      echo ""
-      echo "# NVIDIA_API_KEY for AI agent"
-      echo "export NVIDIA_API_KEY=\"$nvidia_key\""
-    } >>"$config_path"
-  fi
-  log_success "NVIDIA_API_KEY added to $config_file"
-  export NVIDIA_API_KEY="$nvidia_key"
-}
 
 # ---------------------------------------------------------------------------
 # Summary / main
@@ -791,7 +740,6 @@ main() {
     exit 1
   fi
 
-  setup_nvidia_api_key
   print_summary
   log_success "Setup completed successfully!"
 }

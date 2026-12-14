@@ -37,6 +37,8 @@ return {
 			"dockerfile",
 			"python",
 			"toml",
+			"go",
+			"bash",
 		},
 	},
 	config = function(_, opts)

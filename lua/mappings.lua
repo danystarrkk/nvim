@@ -11,14 +11,15 @@ map("n", "<C-d>", "<C-d>zz", { desc = "Scroll down and center" })
 map("n", "<C-u>", "<C-u>zz", { desc = "Scroll up and center" })
 
 -- Manejo de buffers
-map("n", "<leader>h", ":bprevious<CR>", { desc = "Buffer previous" })
-map("n", "<leader>l", ":bNext<CR>", { desc = "Buffer next" })
 map("n", "H", function()
 	require("nvchad.tabufline").prev()
 end, { desc = "Ir al buffer anterior" })
 map("n", "L", function()
 	require("nvchad.tabufline").next()
 end, { desc = "Ir al siguiente buffer" })
+
+-- LSP
+map("n", "<leader>lr", "<cmd>LspRestart<CR>", { desc = "Reiniciar LSP" })
 
 -- Comentarios
 map("v", "<leader>wc", "gc", { desc = "Toggle comment", remap = true })
