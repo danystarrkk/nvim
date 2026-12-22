@@ -24,7 +24,7 @@ return {
             return "]c"
           end
           vim.schedule(function()
-            gs.next_hunk()
+            gs.nav_hunk("next")
           end)
           return "<Ignore>"
         end, { expr = true, desc = "Siguiente cambio (hunk)" })
@@ -33,14 +33,14 @@ return {
             return "[c"
           end
           vim.schedule(function()
-            gs.prev_hunk()
+            gs.nav_hunk("prev")
           end)
           return "<Ignore>"
         end, { expr = true, desc = "Anterior cambio (hunk)" })
         map("n", "<leader>rh", gs.reset_hunk, { desc = "Resetear (deshacer) hunk actual" })
         map("n", "<leader>ph", gs.preview_hunk, { desc = "Previsualizar cambios del hunk" })
         map("n", "<leader>gb", gs.blame_line, { desc = "Ver detalles completos de Git Blame" })
-        map("n", "<leader>td", gs.toggle_deleted, { desc = "Mostrar/Ocultar código borrado" })
+        map("n", "<leader>td", gs.preview_hunk_inline, { desc = "Mostrar/Ocultar código borrado" })
       end,
     }
   end,

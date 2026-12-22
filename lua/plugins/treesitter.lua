@@ -41,12 +41,8 @@ return {
 			"bash",
 		},
 	},
-	config = function(_, opts)
-		require("nvim-treesitter").setup({})
-
-		-- Indentacion con treesitter: en main ya no se activa con indent.enable.
-		-- Solo se asigna indentexpr si hay parser para el filetype, para no
-		-- tocar los buffers donde no lo hay.
+	init = function()
+		-- Register FileType indent autocmd at startup so the first buffer is not missed.
 		vim.api.nvim_create_autocmd("FileType", {
 			group = vim.api.nvim_create_augroup("NvimTreesitterIndent", { clear = true }),
 			callback = function()
@@ -56,6 +52,9 @@ return {
 				end
 			end,
 		})
+	end,
+	config = function(_, opts)
+		require("nvim-treesitter").setup({})
 
 		-- Instala en background solo los parsers que falten (install() omite los
 		-- ya presentes). Sin esto, ensure_installed solo lo consume :TSInstallAll.

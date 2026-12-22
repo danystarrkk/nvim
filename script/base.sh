@@ -42,7 +42,9 @@ ASSUME_YES=false
 SKIP_NPM_GLOBAL=false
 NO_OPTIONAL=false
 CHECK_ONLY=false
+PROFILE=""
 
+NVIM_CONFIG_DIR="${NVIM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/nvim}"
 LOG_FILE="${NVIM_SETUP_LOG:-/tmp/nvim-setup-$(date +%Y%m%d-%H%M%S).log}"
 
 DISTRO_ID="unknown"
@@ -74,11 +76,10 @@ readonly TOOLS_SPEC=(
   "cargo|required|cargo|arch=rust,void=rust,alpine=cargo,debian=cargo,rhel=cargo,suse=cargo,nixos=cargo,gentoo=dev-lang/rust,default=cargo"
   "rustc|required|rustc|arch=rust,void=rust,alpine=rust,debian=rustc,rhel=rustc,suse=rust,nixos=rustc,gentoo=dev-lang/rust,default=rustc"
   "clang|required|clang|default=clang"
-  "llvm|optional|llvm-config|rhel=llvm-devel,alpine=llvm18+llvm17,default=llvm"
-  # tree-sitter CLI: optional on purpose. nvim-treesitter compiles parsers with
-  # the C compiler; the CLI is only needed for manual parser work, and Debian
-  # stable does not ship it.
-  "tree-sitter|optional|tree-sitter|arch=tree-sitter-cli,rhel=tree-sitter-cli,debian=tree-sitter-cli,suse=tree-sitter-cli,alpine=tree-sitter-cli,void=tree-sitter-cli,nixos=tree-sitter,default=tree-sitter-cli"
+  "llvm|required|llvm-config|alpine=llvm18+llvm17,default=llvm"
+  # tree-sitter CLI: required by nvim-treesitter on the main branch to compile
+  # parsers from grammar definitions.
+  "tree-sitter|required|tree-sitter|arch=tree-sitter-cli,rhel=tree-sitter-cli,debian=tree-sitter-cli,suse=tree-sitter-cli,alpine=tree-sitter-cli,void=tree-sitter-cli,nixos=tree-sitter,default=tree-sitter-cli"
   "node|check|node|default=node"
   "npm|check|npm|default=npm"
   "nvim|check|nvim|default=nvim"
@@ -119,11 +120,21 @@ parse_args() {
     --check-only) CHECK_ONLY=true ;;
     --no-optional) NO_OPTIONAL=true ;;
     --skip-npm-global) SKIP_NPM_GLOBAL=true ;;
+    --desktop)
+      [[ "$PROFILE" == "portable" ]] && die "Options --desktop and --portable are mutually exclusive"
+      PROFILE="desktop"
+      ;;
+    --portable)
+      [[ "$PROFILE" == "desktop" ]] && die "Options --desktop and --portable are mutually exclusive"
+      PROFILE="portable"
+      ;;
     --help | -h)
       cat <<EOF
 Usage: ${0##*/} [OPTIONS]
 
 Options:
+  --desktop           Configure desktop profile (full AI plugins enabled)
+  --portable          Configure portable profile (disable AI/external plugins)
   --dry-run           Show what would be done without executing
   --verbose           Enable verbose output
   --yes, -y           Non-interactive: assume yes
@@ -297,11 +308,12 @@ cmd_present() {
     command_exists bat || command_exists batcat
     ;;
   venv)
-    command_exists python3 && python3 -m venv --help &>/dev/null && python3 -c "import ensurepip" &>/dev/null
+    # On Debian/Ubuntu, python3 ships without ensurepip until python3-venv is installed.
+    command_exists python3 && python3 -c "import venv, ensurepip" &>/dev/null
     ;;
   llvm)
-    # Arch ships /usr/bin/llvm-config; Debian ships versioned llvm-config-N.
-    command_exists llvm-config || compgen -G "llvm-config-*" >/dev/null
+    # Arch ships /usr/bin/llvm-config; Debian ships versioned llvm-config-N in PATH.
+    command_exists llvm-config || compgen -c llvm-config- >/dev/null
     ;;
   *)
     command_exists "$cmd"
@@ -694,14 +706,95 @@ detect_shell_config() {
 
 
 # ---------------------------------------------------------------------------
+# Profile selection (desktop vs portable)
+# ---------------------------------------------------------------------------
+select_profile() {
+  if [[ -n "$PROFILE" ]]; then
+    log_info "Profile selected via CLI: $PROFILE"
+    return 0
+  fi
+
+  if [[ -t 0 && "$ASSUME_YES" == false ]]; then
+    echo
+    log_info "Select Neovim profile:"
+    echo "  1) Desktop  - Full AI plugins enabled (codecompanion, img-clip, fidget)"
+    echo "  2) Portable - No AI or external-connection plugins"
+    local choice=""
+    while true; do
+      if ! read -r -p "Choose profile [1/2] (default: 1): " choice; then
+        choice="1"
+      fi
+      case "${choice:-1}" in
+      1 | desktop | Desktop | DESKTOP)
+        PROFILE="desktop"
+        break
+        ;;
+      2 | portable | Portable | PORTABLE)
+        PROFILE="portable"
+        break
+        ;;
+      *)
+        log_warn "Invalid selection: '$choice'. Please enter 1 or 2."
+        ;;
+      esac
+    done
+    log_info "Profile selected interactively: $PROFILE"
+  else
+    if [[ -f /.dockerenv ]]; then
+      PROFILE="portable"
+      log_info "Non-interactive session inside container (/.dockerenv detected): selecting portable profile"
+    else
+      PROFILE="desktop"
+      log_info "Non-interactive session: selecting desktop profile"
+    fi
+  fi
+}
+
+apply_profile() {
+  local marker="$NVIM_CONFIG_DIR/.portable"
+
+  if [[ "$PROFILE" == "portable" ]]; then
+    log_info "Applying portable profile (AI/external plugins disabled)..."
+    if [[ ! -d "$NVIM_CONFIG_DIR" ]]; then
+      run_cmd mkdir -p "$NVIM_CONFIG_DIR" || die "Failed to create Neovim config directory: $NVIM_CONFIG_DIR"
+    fi
+    run_cmd touch "$marker" || die "Failed to create profile marker: $marker"
+    if [[ "$DRY_RUN" == true ]]; then
+      log_info "Portable marker would be created at: $marker"
+    else
+      log_success "Portable profile enabled ($marker)"
+    fi
+  else
+    log_info "Applying desktop profile (full AI plugins enabled)..."
+    if [[ -e "$marker" ]]; then
+      run_cmd rm -f "$marker" || die "Failed to remove profile marker: $marker"
+      if [[ "$DRY_RUN" == true ]]; then
+        log_info "Portable marker would be removed from: $marker"
+      else
+        log_success "Desktop profile enabled (removed $marker)"
+      fi
+    else
+      log_success "Desktop profile enabled (no $marker marker present)"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Summary / main
 # ---------------------------------------------------------------------------
 print_summary() {
+  local profile_display="${PROFILE:-desktop}"
+  local marker="$NVIM_CONFIG_DIR/.portable"
   echo
   log_info "========================================="
   log_info "  Neovim Dependencies Setup Complete"
   log_info "========================================="
   echo
+  if [[ "$profile_display" == "portable" ]]; then
+    log_info "Profile:  portable (AI/external plugins disabled; marker: $marker)"
+  else
+    log_info "Profile:  desktop (full AI plugins enabled)"
+  fi
   log_info "Log file: $LOG_FILE"
   echo
   log_info "Next steps:"
@@ -729,6 +822,9 @@ main() {
     verify_installations
     exit $?
   fi
+
+  select_profile
+  apply_profile
 
   install_system_deps
   install_node

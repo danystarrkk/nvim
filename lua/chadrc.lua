@@ -5,12 +5,44 @@ M.base46 = {
 	theme = "ayu_dark",
 }
 M.ui = {
-	term = false,
 	statusline = {
 		separator_style = "round",
 	},
-	lsp = {
-		signature = false,
+}
+
+M.lsp = {
+	signature = false,
+}
+
+M.mason = {
+	pkgs = {
+		"lua-language-server",
+		"stylua",
+		"html-lsp",
+		"emmet-language-server",
+		"css-lsp",
+		"prettier",
+		"typescript-language-server",
+		"intelephense",
+		"clangd",
+		"dockerfile-language-server",
+		"json-lsp",
+		"marksman",
+		"pyright",
+		"black",
+		"isort",
+		"tailwindcss-language-server",
+		"taplo",
+		"bash-language-server",
+		"shellcheck",
+		"shfmt",
+		"gopls",
+		"gofumpt",
+		"goimports",
+		"eslint_d",
+		"phpstan",
+		"php-cs-fixer",
+		"clang-format",
 	},
 }
 

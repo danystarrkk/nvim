@@ -32,7 +32,7 @@ return {
       root_folder_label = false,
 
       group_empty = true,
-      highlight_git = true,
+      highlight_git = "name",
 
       highlight_opened_files = "name",
       highlight_modified = "icon",

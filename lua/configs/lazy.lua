@@ -1,6 +1,7 @@
 return {
   defaults = { lazy = true },
   install = { colorscheme = { "nvchad" } },
+  rocks = { enabled = false },
 
   ui = {
     icons = {
@@ -28,7 +29,6 @@ return {
         "tar",
         "tarPlugin",
         "rrhelper",
-        "spellfile_plugin",
         "vimball",
         "vimballPlugin",
         "zip",

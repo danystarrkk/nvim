@@ -19,7 +19,7 @@ map("n", "L", function()
 end, { desc = "Ir al siguiente buffer" })
 
 -- LSP
-map("n", "<leader>lr", "<cmd>LspRestart<CR>", { desc = "Reiniciar LSP" })
+map("n", "<leader>lr", "<cmd>lsp restart<CR>", { desc = "Reiniciar LSP" })
 
 -- Comentarios
 map("v", "<leader>wc", "gc", { desc = "Toggle comment", remap = true })
@@ -35,12 +35,15 @@ map("n", "<leader>e", "<cmd>NvimTreeToggle<CR>", { desc = "Abrir/Cerrar Explorad
 -- Salir del modo terminal al modo normal usando doble Esc
 map("t", "<Esc><Esc>", "<C-\\><C-n>", { desc = "Entrar en modo normal desde terminal" })
 
+local lazygit
 map("n", "<leader>gg", function()
-	local Terminal = require("toggleterm.terminal").Terminal
-	local lazygit = Terminal:new({
-		cmd = "lazygit",
-		direction = "float",
-		hidden = true,
-	})
+	if not lazygit then
+		local Terminal = require("toggleterm.terminal").Terminal
+		lazygit = Terminal:new({
+			cmd = "lazygit",
+			direction = "float",
+			hidden = true,
+		})
+	end
 	lazygit:toggle()
 end, { desc = "Abrir Lazygit" })
